@@ -14,6 +14,7 @@ Conventions used throughout:
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -97,20 +98,57 @@ def _next_pow2(n: int) -> int:
     return 1 << (int(n) - 1).bit_length()
 
 
+_TEMPLATE_RFFT_MAX_ENTRIES = 32
+_TEMPLATE_RFFT_MAX_LEN = 262144
+_TEMPLATE_RFFT_CACHE: OrderedDict[tuple[int, tuple[int, ...], bytes], np.ndarray] = OrderedDict()
+
+
+def _template_rfft_conj(t: np.ndarray, n: int) -> np.ndarray:
+    """Cached conjugate rfft of template ``t`` padded to ``n``, mutation-safe."""
+    if len(t) > _TEMPLATE_RFFT_MAX_LEN:
+        return np.conj(np.fft.rfft(t, n))
+    key = (n, t.shape, t.tobytes())
+    cached = _TEMPLATE_RFFT_CACHE.get(key)
+    if cached is not None:
+        _TEMPLATE_RFFT_CACHE.move_to_end(key)
+        return cached
+    T = np.conj(np.fft.rfft(t, n))
+    T.setflags(write=False)
+    _TEMPLATE_RFFT_CACHE[key] = T
+    if len(_TEMPLATE_RFFT_CACHE) > _TEMPLATE_RFFT_MAX_ENTRIES:
+        _TEMPLATE_RFFT_CACHE.popitem(last=False)
+    return T
+
+
+def _complex_abs(re: np.ndarray, im: np.ndarray) -> np.ndarray:
+    """SIMD-vectorized, overflow- and underflow-safe magnitude |re + 1j * im|."""
+    # NumPy's complex128 abs ufunc is SIMD-vectorized with overflow/underflow scaling,
+    # whereas np.hypot on float64 calls scalar libm hypot per element.
+    z = np.empty(len(re), dtype=np.complex128)
+    z.real = re
+    z.imag = im
+    return np.abs(z)
+
+
 def analytic_envelope(x: np.ndarray) -> np.ndarray:
     """Magnitude of the analytic signal (Hilbert envelope)."""
     x = np.asarray(x, dtype=np.float64)
     n = len(x)
     if n == 0:
         return x
+    if n % 2 == 0:
+        # For real x, Re(z) = x and Im(z) has one-sided spectrum -1j * X on
+        # interior bins (0 at DC and Nyquist), halving FFT work and memory.
+        X = np.fft.rfft(x)
+        X[0] = 0.0
+        X[-1] = 0.0
+        X[1:-1] *= -1j
+        hilb = np.fft.irfft(X, n)
+        return _complex_abs(x, hilb)
     X = np.fft.fft(x)
     h = np.zeros(n)
-    if n % 2 == 0:
-        h[0] = h[n // 2] = 1
-        h[1 : n // 2] = 2
-    else:
-        h[0] = 1
-        h[1 : (n + 1) // 2] = 2
+    h[0] = 1
+    h[1 : (n + 1) // 2] = 2
     return np.abs(np.fft.ifft(X * h))
 
 
@@ -121,16 +159,31 @@ def correlate_valid(x: np.ndarray, template: np.ndarray) -> np.ndarray:
     if len(x) < len(t):
         return np.zeros(0)
     n = _next_pow2(len(x) + len(t))
-    c = np.fft.irfft(np.fft.rfft(x, n) * np.conj(np.fft.rfft(t, n)), n)
+    c = np.fft.irfft(np.fft.rfft(x, n) * _template_rfft_conj(t, n), n)
     return c[: len(x) - len(t) + 1]
 
 
-def bandpass(x: np.ndarray, sr: float, f_lo: float, f_hi: float, edge: float = 150.0) -> np.ndarray:
-    """Zero-phase FFT band-pass with raised-cosine edges."""
+def _analytic_correlate_valid(x: np.ndarray, template: np.ndarray) -> np.ndarray:
+    """Envelope of correlate_valid(x, template) computed in one power-of-2 FFT."""
     x = np.asarray(x, dtype=np.float64)
+    t = np.asarray(template, dtype=np.float64)
+    if len(x) < len(t):
+        return np.zeros(0)
+    out_len = len(x) - len(t) + 1
+    n = _next_pow2(len(x) + len(t))
+    S = np.fft.rfft(x, n) * _template_rfft_conj(t, n)
+    c = np.fft.irfft(S, n)[:out_len]
+    S[0] = 0.0
+    S[-1] = 0.0
+    S[1:-1] *= -1j
+    hilb = np.fft.irfft(S, n)[:out_len]
+    return _complex_abs(c, hilb)
+
+
+def _bandpass_spectrum(
+    x: np.ndarray, sr: float, f_lo: float, f_hi: float, edge: float = 150.0
+) -> np.ndarray:
     n = len(x)
-    if n == 0:
-        return x
     X = np.fft.rfft(x)
     f = np.fft.rfftfreq(n, 1.0 / sr)
     mask = np.zeros_like(f)
@@ -140,7 +193,36 @@ def bandpass(x: np.ndarray, sr: float, f_lo: float, f_hi: float, edge: float = 1
     mask[lo_edge] = 0.5 * (1 - np.cos(np.pi * (f[lo_edge] - (f_lo - edge)) / edge))
     hi_edge = (f > f_hi) & (f <= f_hi + edge)
     mask[hi_edge] = 0.5 * (1 + np.cos(np.pi * (f[hi_edge] - f_hi) / edge))
-    return np.fft.irfft(X * mask, n)
+    return X * mask
+
+
+def bandpass(x: np.ndarray, sr: float, f_lo: float, f_hi: float, edge: float = 150.0) -> np.ndarray:
+    """Zero-phase FFT band-pass with raised-cosine edges."""
+    x = np.asarray(x, dtype=np.float64)
+    n = len(x)
+    if n == 0:
+        return x
+    return np.fft.irfft(_bandpass_spectrum(x, sr, f_lo, f_hi, edge), n)
+
+
+def _bandpass_envelope(
+    x: np.ndarray, sr: float, f_lo: float, f_hi: float, edge: float = 150.0
+) -> np.ndarray:
+    """Analytic envelope of bandpass(x, ...) reusing the rfft spectrum directly."""
+    x = np.asarray(x, dtype=np.float64)
+    n = len(x)
+    if n == 0:
+        return x
+    Y = _bandpass_spectrum(x, sr, f_lo, f_hi, edge)
+    y = np.fft.irfft(Y, n)
+    Y[0] = 0.0
+    if n % 2 == 0:
+        Y[-1] = 0.0
+        Y[1:-1] *= -1j
+    else:
+        Y[1:] *= -1j
+    hilb = np.fft.irfft(Y, n)
+    return _complex_abs(y, hilb)
 
 
 def moving_average(x: np.ndarray, n: int) -> np.ndarray:
@@ -271,8 +353,7 @@ def detect_chirp(
     if hi - lo < 4:
         return None
     seg = x[lo : hi + nt - 1]
-    c = correlate_valid(seg, template)
-    env = analytic_envelope(c)
+    env = _analytic_correlate_valid(seg, template)
     p = int(np.argmax(env))
     peak = float(env[p])
     noise = float(np.median(env)) + 1e-12
@@ -350,10 +431,10 @@ def detect_onset(
     if hi - lo < int(0.02 * sr):
         return None
     if f_center is not None:
-        y = bandpass(x, sr, f_center - bandwidth / 2, f_center + bandwidth / 2)
+        raw_env = _bandpass_envelope(x, sr, f_center - bandwidth / 2, f_center + bandwidth / 2)
     else:
-        y = bandpass(x, sr, 800.0, min(12000.0, sr / 2 - 200))
-    env = moving_average(analytic_envelope(y), max(1, int(smooth * sr)))
+        raw_env = _bandpass_envelope(x, sr, 800.0, min(12000.0, sr / 2 - 200))
+    env = moving_average(raw_env, max(1, int(smooth * sr)))
     seg = env[lo:hi]
     p = int(np.argmax(seg))
     peak = float(seg[p])

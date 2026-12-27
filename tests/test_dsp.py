@@ -207,3 +207,171 @@ def test_source_belief_peaks_at_the_source():
     pts, w = mystery.source_belief([(P, T)], P)
     assert abs(w.sum() - 1) < 1e-9
     assert np.hypot(*(pts[np.argmax(w)] - src)) < 0.25
+
+
+def _ref_analytic_envelope_fft(x: np.ndarray) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float64)
+    n = len(x)
+    if n == 0:
+        return x
+    X = np.fft.fft(x)
+    h = np.zeros(n)
+    if n % 2 == 0:
+        h[0] = h[n // 2] = 1
+        h[1 : n // 2] = 2
+    else:
+        h[0] = 1
+        h[1 : (n + 1) // 2] = 2
+    return np.abs(np.fft.ifft(X * h))
+
+
+@pytest.mark.parametrize("n", [0, 1, 2, 3, 4, 5, 16, 17, 1024, 4097, 44100, 48000])
+def test_analytic_envelope_matches_full_fft_reference(n):
+    rng = np.random.default_rng(100 + n)
+    # Include DC offset and Nyquist alternating energy so DC/Nyquist zeroing is exercised.
+    x = rng.standard_normal(n) + 1.5
+    if n >= 2:
+        x += 0.75 * ((-1.0) ** np.arange(n))
+    got = dsp.analytic_envelope(x)
+    ref = _ref_analytic_envelope_fft(x)
+    assert got.shape == ref.shape
+    if n > 0:
+        assert np.max(np.abs(got - ref)) < 1e-12
+
+
+@pytest.mark.parametrize("n", [1024, 1025, 48000])
+def test_analytic_envelope_exact_cosine_amplitude(n):
+    t = np.arange(n, dtype=np.float64)
+    amp = 3.25
+    # Integer number of cycles ensures exact discrete analytic signal |z[t]| == amp.
+    x = amp * np.cos(2.0 * np.pi * 37.0 * t / n + 0.42)
+    env = dsp.analytic_envelope(x)
+    assert np.max(np.abs(env - amp)) < 1e-12
+
+
+def test_analytic_envelope_does_not_overflow_or_underflow_extremes():
+    x_big = np.array([1e200, 0.0, -1e200, 0.0])
+    env_big = dsp.analytic_envelope(x_big)
+    assert np.all(np.isfinite(env_big))
+    assert np.allclose(env_big, 1e200, rtol=1e-12)
+
+    x_small = np.array([1e-200, 0.0, -1e-200, 0.0])
+    env_small = dsp.analytic_envelope(x_small)
+    assert np.allclose(env_small, 1e-200, rtol=1e-12, atol=0.0)
+
+
+def test_correlate_valid_matches_numpy_and_cache_is_mutation_safe():
+    dsp._TEMPLATE_RFFT_CACHE.clear()
+    rng = np.random.default_rng(2026)
+    x = rng.standard_normal(4096)
+    template = rng.standard_normal(257).copy()
+
+    # First call populates cache; second call hits cache.
+    c1 = dsp.correlate_valid(x, template)
+    c2 = dsp.correlate_valid(x, template)
+    ref1 = np.correlate(x, template, mode="valid")
+    assert np.max(np.abs(c1 - ref1)) < 1e-11
+    assert np.array_equal(c1, c2)
+    assert len(dsp._TEMPLATE_RFFT_CACHE) == 1
+
+    # Cached spectrum must be read-only.
+    cached_spec = next(iter(dsp._TEMPLATE_RFFT_CACHE.values()))
+    assert not cached_spec.flags.writeable
+
+    # Mutate template in place: must NOT return stale cached correlation.
+    template[0] += 5.0
+    template[-1] -= 3.0
+    c3 = dsp.correlate_valid(x, template)
+    ref3 = np.correlate(x, template, mode="valid")
+    assert np.max(np.abs(c3 - ref3)) < 1e-11
+    assert not np.allclose(c3, c1)
+
+    # Edge case: len(x) < len(template) returns empty array.
+    assert len(dsp.correlate_valid(template[:10], template)) == 0
+
+
+def test_template_rfft_cache_bounds_and_large_bypass():
+    dsp._TEMPLATE_RFFT_CACHE.clear()
+    rng = np.random.default_rng(77)
+    x = rng.standard_normal(256)
+    for k in range(dsp._TEMPLATE_RFFT_MAX_ENTRIES + 8):
+        t = np.full(32, float(k + 1), dtype=np.float64)
+        dsp.correlate_valid(x, t)
+    assert len(dsp._TEMPLATE_RFFT_CACHE) == dsp._TEMPLATE_RFFT_MAX_ENTRIES
+
+    # Templates longer than _TEMPLATE_RFFT_MAX_LEN skip caching.
+    dsp._TEMPLATE_RFFT_CACHE.clear()
+    big_t = np.zeros(dsp._TEMPLATE_RFFT_MAX_LEN + 1, dtype=np.float64)
+    big_t[0] = 1.0
+    out = dsp.correlate_valid(big_t, big_t)
+    assert len(out) == 1 and abs(out[0] - 1.0) < 1e-12
+    assert len(dsp._TEMPLATE_RFFT_CACHE) == 0
+
+
+def test_detect_chirp_prime_and_windowed_lengths():
+    sr = 48000
+    ch = dsp.make_chirp(sr)  # len = 3840
+    # Full 2s recording gives prime valid-correlation length 96000 - 3840 + 1 = 92161.
+    x = np.zeros(2 * sr)
+    offset = 24000
+    x[offset : offset + len(ch)] += ch
+    assert len(x) - len(ch) + 1 == 92161
+
+    det_full = dsp.detect_chirp(x, ch, sr=sr)
+    assert det_full is not None
+    assert abs(det_full.index - offset) < 0.1
+    assert abs(det_full.strongest_index - offset) < 0.1
+
+    # Even 1s calibration window [lo, hi) = [10000, 58000) -> L = 48000.
+    det_win = dsp.detect_chirp(x, ch, lo=10000, hi=58000, sr=sr)
+    assert det_win is not None
+    assert abs(det_win.index - offset) < 0.1
+    assert abs(det_win.index - det_full.index) < 1e-3
+
+    # Also verify _analytic_correlate_valid handles empty / short inputs and
+    # matches zero-padded analytic envelope on signals with DC & Nyquist energy.
+    assert len(dsp._analytic_correlate_valid(x[:10], ch)) == 0
+    rng = np.random.default_rng(909)
+    sig = rng.standard_normal(512) + 2.0 + 1.0 * ((-1.0) ** np.arange(512))
+    tpl = rng.standard_normal(65) + 1.5 + 0.5 * ((-1.0) ** np.arange(65))
+    n_pad = dsp._next_pow2(len(sig) + len(tpl))
+    full_corr = np.fft.irfft(np.fft.rfft(sig, n_pad) * np.conj(np.fft.rfft(tpl, n_pad)), n_pad)
+    ref_env = _ref_analytic_envelope_fft(full_corr)[: len(sig) - len(tpl) + 1]
+    got_env = dsp._analytic_correlate_valid(sig, tpl)
+    assert np.max(np.abs(got_env - ref_env)) < 1e-11
+
+
+@pytest.mark.parametrize("n_extra", [0, 1])
+def test_detect_onset_matches_bandpass_envelope_baseline(n_extra):
+    sr = 48000.0
+    rng = np.random.default_rng(314 + n_extra)
+    beep = dsp.make_beep(sr, freq=3150.0)
+    x = rng.normal(0.0, 0.002, int(2 * sr) + n_extra)
+    offset = 36000
+    x[offset : offset + len(beep)] += 0.5 * beep
+
+    # Direct parity check of _bandpass_envelope vs analytic_envelope(bandpass(...))
+    # for both even (n_extra=0) and odd (n_extra=1) lengths, including full passband
+    # [0, sr/2] so DC, Nyquist, and top odd-length bins are all exercised.
+    x_dc = x + 0.5 + 0.25 * ((-1.0) ** np.arange(len(x)))
+    got_env = dsp._bandpass_envelope(x_dc, sr, 2400.0, 3900.0)
+    ref_env = _ref_analytic_envelope_fft(dsp.bandpass(x_dc, sr, 2400.0, 3900.0))
+    assert np.max(np.abs(got_env - ref_env)) < 1e-12
+    x_small = rng.standard_normal(64 + n_extra) + 1.5 + 0.75 * ((-1.0) ** np.arange(64 + n_extra))
+    got_full = dsp._bandpass_envelope(x_small, sr, 0.0, sr / 2.0)
+    ref_full = _ref_analytic_envelope_fft(dsp.bandpass(x_small, sr, 0.0, sr / 2.0))
+    assert np.max(np.abs(got_full - ref_full)) < 1e-12
+    assert len(dsp._bandpass_envelope(np.zeros(0), sr, 2400.0, 3900.0)) == 0
+
+    on_tonal = dsp.detect_onset(
+        x, sr, f_center=3150.0, bandwidth=1500.0, smooth=0.001, above_floor_db=10.0
+    )
+    assert on_tonal is not None
+    assert abs(on_tonal.index - offset) < 100  # within ~2ms of burst start
+    assert on_tonal.freq == 3150.0
+
+    on_broad = dsp.detect_onset(x, sr, f_center=None)
+    assert on_broad is not None
+    assert abs(on_broad.index - offset) < 150
+    assert on_broad.freq is None
+
